@@ -1,0 +1,27 @@
+{
+  "name": "the-gcloud-mcp",
+  "version": "0.1.0",
+  "description": "Containerized wrapper for Google Cloud MCP servers (gcloud, storage, observability)",
+  "main": "dist/entrypoint.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "nodemon --exec ts-node src/entrypoint.ts",
+    "start": "node dist/entrypoint.js",
+    "test": "echo 'Tests not yet implemented'"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "@google-cloud/gcloud-mcp": "^0.1.0",
+    "@google-cloud/gcloud-mcp-storage": "^0.1.0",
+    "@google-cloud/gcloud-mcp-observability": "^0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.0.0",
+    "ts-node": "^10.9.0",
+    "nodemon": "^3.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
