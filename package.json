@@ -1,7 +1,7 @@
 {
   "name": "the-gcloud-mcp",
   "version": "0.1.0",
-  "description": "Containerized wrapper for Google Cloud MCP servers (gcloud, storage, observability)",
+  "description": "Aggregating MCP proxy for Google Cloud MCP servers (gcloud, observability, storage)",
   "main": "dist/entrypoint.js",
   "scripts": {
     "build": "tsc",
@@ -10,10 +10,11 @@
     "test": "echo 'Tests not yet implemented'"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0",
-    "@google-cloud/gcloud-mcp": "^0.1.0",
-    "@google-cloud/gcloud-mcp-storage": "^0.1.0",
-    "@google-cloud/gcloud-mcp-observability": "^0.1.0"
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@google-cloud/gcloud-mcp": "^0.5.3",
+    "@google-cloud/observability-mcp": "^0.2.3",
+    "@google-cloud/storage-mcp": "^0.6.0",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

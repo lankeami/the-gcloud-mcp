@@ -1,388 +1,308 @@
-# the-gcloud-mcp: Implementation Plan
+# the-gcloud-mcp: Implementation Plan (Revised)
 
-**Date:** 2026-05-31  
-**Status:** In Progress  
-**Previous:** Design spec approved (2026-05-31-gcloud-mcp-wrapper-design.md)
+**Date:** 2026-06-01
+**Status:** In Progress — Phase 1 complete, Phase 2 redesigned
+**Supersedes:** Original plan dated 2026-05-31
+**Reason for revision:** During Phase 2 verification, discovered the original
+architecture assumed importable libraries. In reality, Google ships each GCP
+MCP server as a **standalone stdio MCP server** intended to be spawned via
+`npx`. Package names also differ from the spec. Architecture pivoted to an
+**aggregating proxy**.
 
-## Overview
+## What changed from the original plan
 
-This document breaks down the implementation of the containerized gcloud-mcp wrapper into discrete, sequenced tasks. The workflow follows: Design → Plan → Implement → Test → PR.
+| Original assumption | Reality |
+|---|---|
+| 3 packages: `@google-cloud/gcloud-mcp`, `…-storage`, `…-observability` | 3 packages (v0): `@google-cloud/gcloud-mcp`, `@google-cloud/observability-mcp`, `@google-cloud/storage-mcp` |
+| Import as libraries, register tools | They are stdio binaries — no library API |
+| Build one MCP server with merged tool list | Build an **MCP-to-MCP aggregating proxy**: spawn each as a child process, act as MCP client to each, expose a single MCP HTTP server upstream |
+| MCP SDK `^1.0.0` | Pin to `^1.29.0` (current) |
+| SSE transport | Use Streamable HTTP transport (modern MCP); SSE optional for legacy clients |
+| Tools flat-namespaced naturally | Must explicitly namespace (tool name collisions exist, e.g. `list_buckets` in both `storage` and `observability`) |
 
-All tasks are organized by file/component with clear dependencies and success criteria.
+## Architecture (Option A: Aggregating Proxy)
 
-## Phase 1: Project Setup (No Code Dependencies)
+```
+                                                  ┌──────────────────┐
+                                                  │ gcloud-mcp       │
+                                       ┌─stdio──→ │ (npx subprocess) │
+                                       │          └──────────────────┘
+                                       │          ┌──────────────────┐
+  Claude Code                          │          │ observability-   │
+       │                               ├─stdio──→ │ mcp (subprocess) │
+       │ MCP over HTTP                 │          └──────────────────┘
+       ▼                               │          ┌──────────────────┐
+  ┌──────────────────────────────┐     │          │ storage-mcp      │
+  │ entrypoint.ts (aggregator)   │─────┼─stdio──→ │ (subprocess)     │
+  │                              │     │          └──────────────────┘
+  │  - MCP Server (HTTP, :8080)  │     │          ┌──────────────────┐
+  │  - 4× MCP Client (stdio)     │     └─stdio──→ │ backupdr-mcp     │
+  │  - tool name namespacing     │                │ (subprocess)     │
+  │  - request routing           │                └──────────────────┘
+  └──────────────────────────────┘
+```
 
-These tasks can run in parallel—they set up the project structure and configuration without requiring other components.
+**Namespacing scheme:** `{server}__{tool}` (double underscore separator).
+Examples: `gcloud__run_gcloud_command`, `observability__list_log_entries`,
+`storage__list_buckets`, `backupdr__list_backup_vaults`.
 
-### Task 1.1: Create `.gitignore`
+## Phase 1: Project Setup — ✅ COMPLETE
 
-**File:** `.gitignore`
+Committed in `9c93e47`:
+- ✅ `.gitignore` (allow-list for `.env.example`)
+- ✅ `.env.example`
+- ✅ `.npmrc`
+- ✅ `package.json` (deps need correction — see Task 2.0)
+- ✅ `tsconfig.json`
+- ✅ `README.md` (will need update once entrypoint API confirmed)
+- ✅ `docs/IMPLEMENTATION_PLAN.md` (this file)
 
-**What:**
-- Standard Node.js ignore rules
-- Include: `node_modules/`, `dist/`, `.env`, `.env.local`, Docker build artifacts, OS files
+## Phase 2: Core Implementation
 
-**Success Criteria:**
-- File exists and prevents accidental commits of build artifacts, secrets, and node_modules
-
----
-
-### Task 1.2: Create `.env.example`
-
-**File:** `.env.example`
-
-**What:**
-- Template for environment variables
-- Document PORT (default 8080), GCP_PROJECT (auto-detected)
-- Non-secret values only
-
-**Success Criteria:**
-- File exists with clear documentation of each variable
-- Users can copy to `.env` for local overrides
-
----
-
-### Task 1.3: Create `package.json`
+### Task 2.0: Correct `package.json` dependencies
 
 **File:** `package.json`
 
 **What:**
-- Node.js project metadata (name, version, description)
-- Main entry point: `dist/entrypoint.js` (compiled TypeScript)
-- Scripts: `build`, `dev`, `start`, `test`
-- Dependencies:
-  - `@modelcontextprotocol/sdk` (MCP SDK)
-  - `@google-cloud/gcloud-mcp` (gcloud MCP server)
-  - `@google-cloud/gcloud-mcp-storage` (storage MCP server)
-  - `@google-cloud/gcloud-mcp-observability` (observability MCP server)
-- Dev dependencies:
-  - `typescript`
-  - `@types/node`
-  - `ts-node` (for local dev)
-  - `nodemon` (for watch mode during dev)
+- Replace the 3 incorrectly named gcloud-mcp packages with the 4 real ones:
+  - `@google-cloud/gcloud-mcp` (^0.5.3)
+  - `@google-cloud/observability-mcp` (^0.2.3)
+  - `@google-cloud/storage-mcp` (^0.6.0)
+  - `@google-cloud/backupdr-mcp` (^0.1.0)
+- Bump `@modelcontextprotocol/sdk` to `^1.29.0`
+- Add `zod` (used by MCP SDK for schema)
+
+**Why dependencies at all?** The subprocesses are spawned via `npx`, which
+will fetch them on demand. But pinning in `package.json` (a) declares intent,
+(b) lets us pre-install in the Docker image to avoid first-call latency, and
+(c) ensures reproducible versions across local and Cloud Run.
 
 **Success Criteria:**
-- `npm install` resolves all dependencies without errors
-- `npm run build` produces valid `dist/entrypoint.js`
-- `npm start` runs the compiled entrypoint
+- `npm install` resolves cleanly
+- `node_modules/.bin/gcloud-mcp --help` runs (each binary is invokable)
 
 ---
 
-### Task 1.4: Create `tsconfig.json`
+### Task 2.1: `src/types.ts` — shared types
 
-**File:** `tsconfig.json`
+**File:** `src/types.ts`
 
 **What:**
-- Strict TypeScript configuration
-- Target: ES2020 (Node.js 20+ supports it)
-- Module: commonjs
-- Lib: es2020
-- Output: `dist/` directory
-- Include: `src/**/*.ts`
-- Exclude: `node_modules/`
+- Config interface: `{ serverName, packageName }`
+- Type for a registered tool's origin: `{ serverName, originalName }`
 
-**Success Criteria:**
-- `tsc --noEmit` passes without errors on empty `src/` directory
+**Success Criteria:** Compiles with `tsc --noEmit`
 
 ---
 
-### Task 1.5: Create `.npmrc` (Optional but Recommended)
+### Task 2.2: `src/subprocess-client.ts` — stdio MCP client per server
 
-**File:** `.npmrc`
+**File:** `src/subprocess-client.ts`
 
 **What:**
-- Ensure consistent npm behavior across environments
-- Set `legacy-peer-deps=true` if needed for MCP SDK compatibility (may not be required)
+- Class `SubprocessClient` that:
+  - Spawns `npx -y @google-cloud/{packageName}` via MCP SDK's
+    `StdioClientTransport`
+  - Connects an MCP `Client` to it
+  - Exposes `listTools()`, `callTool(name, args)`
+  - Handles subprocess lifecycle: log stderr, restart-on-crash policy (TBD —
+    initial implementation: log and propagate failure; do not auto-restart)
+- Inherits env from parent (so `GOOGLE_APPLICATION_CREDENTIALS` etc. propagate)
 
 **Success Criteria:**
-- File exists or is omitted if dependencies resolve cleanly without it
+- Can spawn one server, list its tools, call one tool, and receive a response
+- Test by running against `@google-cloud/gcloud-mcp` only first
 
 ---
 
-## Phase 2: Core Implementation (Sequential Dependencies)
+### Task 2.3: `src/aggregator.ts` — tool registry and routing
 
-These tasks build the runtime code. Task 2.1 is foundational; 2.2–2.4 are independent once 2.1 is complete.
+**File:** `src/aggregator.ts`
 
-### Task 2.1: Implement `src/entrypoint.ts`
+**What:**
+- Class `Aggregator` that:
+  - Holds N `SubprocessClient` instances
+  - On `start()`: spawns all, collects their tool definitions, builds a
+    namespaced registry keyed by `{server}__{tool}`
+  - Exposes `listTools()`: returns the flat namespaced list
+  - Exposes `callTool(namespacedName, args)`: routes to the correct subprocess
+- Handles tool description prefixing (so the LLM knows which server provides
+  it; e.g. prepend `[storage]` to descriptions)
+
+**Success Criteria:**
+- Starting the aggregator brings up all 4 servers
+- `listTools()` returns the union, with no name collisions
+- `callTool()` correctly routes to the originating subprocess
+
+---
+
+### Task 2.4: `src/entrypoint.ts` — HTTP MCP server
 
 **File:** `src/entrypoint.ts`
 
 **What:**
-- Import the 3 MCP server packages (gcloud, storage, observability)
-- Register all tools from each server into a single unified MCP server instance
-- Create an HTTP server with SSE transport on configured PORT
-- Expose `/health` endpoint (returns `{"status":"healthy"}` with 200 status)
-- Read `PORT` and `GCP_PROJECT` from environment
-- Log startup messages: server listening, SSE endpoint ready
-
-**Key Implementation Details:**
-- Use MCP SDK's `SSEServerTransport` for HTTP/SSE
-- Merge tool registrations from all 3 servers so they appear as a flat list to Claude Code
-- Handle graceful shutdown (SIGTERM, SIGINT)
-- All 3 servers' tools will have their own namespacing (e.g., `gcloud_run_list`, `storage_buckets_list`, `logs_query`)
+- Read env: `PORT` (default 8080), optional `GCP_PROJECT`
+- Instantiate `Aggregator` with the 4-server config
+- Start an MCP `Server` using `StreamableHTTPServerTransport` from
+  `@modelcontextprotocol/sdk/server/streamableHttp.js`
+- Register MCP handlers:
+  - `ListToolsRequestSchema` → `aggregator.listTools()`
+  - `CallToolRequestSchema` → `aggregator.callTool(name, args)`
+- Expose `/mcp` (Streamable HTTP) and `/health` (200 + JSON)
+- Graceful shutdown: SIGTERM/SIGINT → stop aggregator (kill all subprocesses)
+  → close HTTP server
+- Log startup: "MCP HTTP server listening on :8080, 4 subprocesses ready"
 
 **Success Criteria:**
-- `npm run build` produces valid JavaScript with no TypeScript errors
-- Compiled `dist/entrypoint.js` can be run with `node dist/entrypoint.js`
-- Server listens on configured PORT
-- `/health` returns 200 and `{"status":"healthy"}`
-- `/sse` endpoint accepts SSE connections
-- No runtime errors when entrypoint starts
+- `npm run build` produces clean JS, no TS errors
+- `node dist/entrypoint.js` starts, brings up subprocesses, listens on 8080
+- `curl http://localhost:8080/health` → `{"status":"healthy","servers":["gcloud","observability","storage","backupdr"]}`
+- Manual MCP client (e.g. `npx @modelcontextprotocol/inspector`) can connect
+  and list/call tools
 
 ---
 
-### Task 2.2: Create `Dockerfile` (Multi-Stage Build)
+### Task 2.5: `Dockerfile` (multi-stage)
 
 **File:** `Dockerfile`
 
-**What:**
-
-**Stage 1 (Builder):**
-- Base: `node:20`
-- Copy `package*.json` and `tsconfig.json`
-- Run `npm ci` (clean install for reproducibility)
+**Stage 1 (builder) — `node:20`:**
+- Copy `package*.json`, `tsconfig.json`
+- `npm ci`
 - Copy `src/`
-- Run `npm run build` to produce `dist/`
+- `npm run build`
 
-**Stage 2 (Runtime):**
-- Base: `node:20-slim` (smaller image)
-- Install `gcloud` CLI (via apt: `google-cloud-cli`)
-- Copy `package*.json` from stage 1
-- Copy `node_modules/` and `dist/` from stage 1
-- Set `ENV PORT=8080`, `ENV GCP_PROJECT=` (empty, will auto-detect)
-- Expose port 8080
-- Health check: `curl http://localhost:8080/health`
-- Entrypoint: `node dist/entrypoint.js`
+**Stage 2 (runtime) — `node:20-slim`:**
+- Install `google-cloud-cli` via apt (needed because gcloud-mcp shells out to
+  `gcloud`)
+- Copy `package*.json`, `node_modules/`, `dist/` from builder
+- `ENV PORT=8080`
+- `EXPOSE 8080`
+- `HEALTHCHECK` curl `/health`
+- `ENTRYPOINT ["node", "dist/entrypoint.js"]`
+
+**Pre-warm npx cache:** Run `npx -y @google-cloud/gcloud-mcp --version` (and
+the other 3) at build time to avoid the first-call cold start. If that command
+isn't supported, install them as a direct dep in stage 1 — they're already in
+`node_modules`.
 
 **Success Criteria:**
-- `docker build -t the-gcloud-mcp:latest .` completes without errors
-- Image is ~1.2–1.5 GB (reasonable for Node + gcloud CLI)
-- `docker run -p 8080:8080 the-gcloud-mcp:latest` starts the server
-- Health check passes
+- `docker build -t the-gcloud-mcp:latest .` completes
+- Image size reasonable (~1.5–2 GB with gcloud CLI)
+- `docker run --rm -p 8080:8080 -v ~/.config/gcloud:/root/.config/gcloud:ro the-gcloud-mcp:latest` brings up server + 4 subprocesses
+- `/health` responds 200
 
 ---
 
-### Task 2.3: Create `Makefile`
+### Task 2.6: `Makefile`
 
 **File:** `Makefile`
 
-**Targets:**
-
-| Target | Command | Notes |
-|--------|---------|-------|
-| `build` | Build Docker image | `docker build -t the-gcloud-mcp:latest .` |
-| `run` | Run container in background | Mount `~/.config/gcloud:ro`, map port 8080, `--restart unless-stopped` |
-| `stop` | Stop running container | `docker stop the-gcloud-mcp` |
-| `logs` | Tail container logs | `docker logs -f the-gcloud-mcp` |
-| `local` | Full local cycle | `make stop && make build && make run && make logs` |
-| `deploy` | Deploy to Cloud Run | Call `./deploy/cloud-run.sh` |
-| `test` | Smoke test | `curl http://localhost:8080/health` |
-
-**Success Criteria:**
-- `make local` completes without errors
-- `make test` returns 200 status and `{"status":"healthy"}`
-- `make logs` tails output in real time
-- `make stop` cleanly stops the container
+Same target list as original plan:
+| Target | Notes |
+|---|---|
+| `build` | `docker build -t the-gcloud-mcp:latest .` |
+| `run` | Mount `~/.config/gcloud:ro`, `-p 8080:8080`, `--restart unless-stopped` |
+| `stop` | `docker stop the-gcloud-mcp` |
+| `logs` | `docker logs -f the-gcloud-mcp` |
+| `local` | `stop && build && run && logs` |
+| `test` | `curl -fsS http://localhost:8080/health` |
+| `deploy` | `./deploy/k8s-deploy.sh` (was `cloud-run.sh` — see Task 2.7) |
 
 ---
 
-### Task 2.4: Create `deploy/cloud-run.sh`
+### Task 2.7: Deployment script — **DEFER**
 
-**File:** `deploy/cloud-run.sh`
+**Status:** Not in this PR.
 
-**What:**
-- Bash script for Cloud Run deployment
-- Steps:
-  1. Detect project ID from `gcloud config get-value project`
-  2. Build Docker image locally
-  3. Push image to Artifact Registry (`gcr.io/<PROJECT>/the-gcloud-mcp:latest`)
-  4. Deploy to Cloud Run with specified service account
-  5. Wait for deployment to complete
-  6. Output the service URL
-- Prompt user for:
-  - Region (default: us-central1)
-  - Service account email (e.g., `gcloud-mcp-runner@project.iam.gserviceaccount.com`)
+**Reason:** B&B org policy restricts internal-tool hosting to the company K8s
+cluster behind Google OAuth ingress; Cloud Run is not approved. Deployment
+requires a Tech-team request (https://forms.gle/yb99bwz2xGkHkKLy8). The
+container we build is K8s-ready; the actual deployment manifests + ingress
+config will be done in coordination with the Tech team after this PR.
 
-**Success Criteria:**
-- Script runs without errors when called with `make deploy`
-- Image is pushed to Artifact Registry
-- Cloud Run service is deployed
-- Service URL is output to the user
-- Service is accessible at the provided URL via `/health` endpoint
+We will still include a **stub** `deploy/README.md` explaining this and
+pointing to the request form, so it's clear that the deployment path is
+intentionally external to this repo.
 
 ---
 
 ## Phase 3: Configuration & Documentation
 
-These are lightweight, independent tasks that finalize the project.
-
-### Task 3.1: Create `LICENSE`
-
-**File:** `LICENSE`
+### Task 3.1: Update `README.md`
 
 **What:**
-- Add appropriate license (user choice: MIT, Apache 2.0, etc.)
-- Standard boilerplate
-
-**Success Criteria:**
-- File exists and matches the license selected
+- Correct package names (gcloud, observability, storage, backupdr)
+- Update Claude Code config example to point at the HTTP MCP endpoint
+  (`http://localhost:8080/mcp`), with the namespacing scheme documented
+- Add a "How it works" diagram (ASCII version of the architecture above)
+- Replace Cloud Run section with K8s deployment note + Tech-team form link
+- Document the 4 servers' tool sets at a high level (link to upstream README
+  rather than duplicating)
 
 ---
 
-### Task 3.2: Verify `.claude/settings.json` Example
+### Task 3.2: `LICENSE`
 
-**File:** (No new file; reference in README)
-
-**What:**
-- Confirm the MCP configuration block in README matches the actual entrypoint structure
-- Example for local: `http://localhost:8080/sse`
-- Example for Cloud Run: includes Authorization header with gcloud token
-
-**Success Criteria:**
-- Configuration in README is accurate and tested
+Choose license (likely Apache-2.0 to match upstream Google packages).
 
 ---
 
 ## Phase 4: Testing & Verification
 
-### Task 4.1: Local Development Testing
+### Task 4.1: Local cycle
+- `make local` brings up the container
+- All 4 subprocesses report ready in logs
+- `make test` → 200
+- Manual MCP inspector can list + call tools
 
-**What:**
-- Run `make local` and verify:
-  - Container starts without errors
-  - Logs show "Server listening on port 8080" and "SSE endpoint ready"
-  - `make test` returns 200 and healthy status
-  - Container can be stopped with `make stop`
-  - Can be restarted with `make run`
-
-**Success Criteria:**
-- Full local development cycle works end-to-end
-
----
-
-### Task 4.2: Cloud Run Deployment Testing
-
-**What:**
-- Run `make deploy` with test service account
-- Verify:
-  - Image builds and pushes successfully
-  - Cloud Run service is created
-  - Service URL is accessible
-  - `/health` endpoint responds with 200
-  - Logs are visible in Cloud Run console
-
-**Success Criteria:**
-- Service is deployed and responding to requests
-
----
-
-### Task 4.3: Claude Code Integration Testing
-
-**What:**
-- Add MCP configuration to `.claude/settings.json`
+### Task 4.2: Claude Code integration
+- Add MCP HTTP config to `.claude/settings.json` (local)
 - Restart Claude Code
-- Verify gcloud tools appear in the Tools panel
-- Test a simple query (e.g., list Cloud Storage buckets)
+- Verify all 4 namespaced tool prefixes appear
+- Run one tool from each server end-to-end (e.g.
+  `gcloud__run_gcloud_command` with `gcloud projects list`)
 
-**Success Criteria:**
-- Claude Code can invoke gcloud-mcp tools successfully
-
----
-
-## Phase 5: Final Steps
-
-### Task 5.1: Commit to Git
-
-**What:**
-- Add all new files to staging
-- Create feature branch (e.g., `feature/implement-gcloud-mcp`)
-- Commit with message: "Implement containerized gcloud-mcp wrapper"
-
-**Success Criteria:**
-- All implementation files are committed
-- Branch is clean and ready for PR
+### Task 4.3: Defer K8s deployment testing
+- Pre-requisite Tech-team request; out of scope for this PR
 
 ---
 
-### Task 5.2: Create Draft PR
+## Phase 5: Finalization
 
-**What:**
-- Push feature branch to remote
-- Open draft PR against `main`
-- Reference the design spec in the PR description
-- Link to the README for usage documentation
+### Task 5.1: Commit phases as logical units
+- Commit 1 (already done): Phase 1 setup
+- Commit 2: package.json correction (Task 2.0)
+- Commit 3: src/ implementation (Tasks 2.1–2.4)
+- Commit 4: Dockerfile + Makefile + deploy/README (Tasks 2.5–2.7)
+- Commit 5: README + LICENSE updates (Phase 3)
 
-**Success Criteria:**
-- Draft PR is visible on GitHub
-- CI/CD checks pass (if configured)
+### Task 5.2: Draft PR against `main`
+- Reference both this plan and the original design spec
+- Note the architectural pivot from "library import" to "aggregating proxy"
+- Note deployment is deferred pending Tech-team request
 
 ---
 
-## Dependency Graph
+## Resolved Decisions
 
-```
-Phase 1 (Parallel)
-├── Task 1.1: .gitignore
-├── Task 1.2: .env.example
-├── Task 1.3: package.json
-├── Task 1.4: tsconfig.json
-└── Task 1.5: .npmrc (optional)
-    │
-    └──▶ Phase 2 (Sequential within phase)
-        ├── Task 2.1: entrypoint.ts (foundational)
-        │   ├──▶ Task 2.2: Dockerfile
-        │   ├──▶ Task 2.3: Makefile
-        │   └──▶ Task 2.4: cloud-run.sh
-        │
-        └──▶ Phase 3 (Parallel)
-            ├── Task 3.1: LICENSE
-            └── Task 3.2: Verify .claude/settings.json
-                │
-                └──▶ Phase 4: Testing (Sequential)
-                    ├── Task 4.1: Local testing
-                    ├── Task 4.2: Cloud Run testing
-                    └── Task 4.3: Claude Code integration
-                        │
-                        └──▶ Phase 5: Finalization
-                            ├── Task 5.1: Git commit
-                            └── Task 5.2: Draft PR
-```
+1. **Subprocess crash policy:** Auto-restart with exponential backoff.
+   Start at 1s, double up to 30s cap. Reset backoff after 60s of stable
+   uptime. After 5 consecutive failures without stabilizing, mark server
+   permanently failed (no further restart) and report degraded health.
+2. **Tool description prefixing:** Prefix descriptions with `[server]`.
+3. **Initial scope:** 3 servers — `gcloud`, `observability`, `storage`.
+   Skip `backupdr` for v0.
+4. **License:** Apache-2.0 (matches upstream Google packages).
 
-## Timeline Estimate
+---
 
-- **Phase 1 (Setup):** ~15–20 minutes (all parallel)
-- **Phase 2 (Core):** ~45–60 minutes (entrypoint is the anchor; Dockerfile/Makefile/script follow)
-- **Phase 3 (Config):** ~5–10 minutes
-- **Phase 4 (Testing):** ~20–30 minutes (includes troubleshooting if needed)
-- **Phase 5 (Finalization):** ~5–10 minutes
-
-**Total:** ~90–130 minutes (1.5–2 hours) end-to-end, assuming no major blockers.
-
-## Known Risks & Mitigation
+## Known Risks
 
 | Risk | Mitigation |
-|------|-----------|
-| MCP server packages may have breaking changes | Pin versions in `package.json` after initial install; test against known-good versions |
-| gcloud CLI installation in Dockerfile may fail | Use official Google Cloud image or apt source; test image build locally first |
-| Port 8080 already in use locally | Makefile can accept `PORT=9000 make local` override |
-| Service account permissions incomplete | Design spec outlines all required IAM roles; deployment script can re-run if roles added later |
-| Large Docker image size | Use `node:20-slim` base; consider multi-stage optimization if size becomes prohibitive |
-
-## Success Criteria (Whole Project)
-
-1. ✓ Design spec reviewed and approved
-2. ✓ README written with comprehensive Cloud Console instructions
-3. ⏳ All Phase 1–5 tasks completed
-4. ⏳ Local development cycle works (`make local` → container starts → `/health` responds)
-5. ⏳ Cloud Run deployment works (`make deploy` → service created and accessible)
-6. ⏳ Claude Code integration works (tools appear in MCP server list, can invoke queries)
-7. ⏳ Draft PR created and reviewed
-
----
-
-## Notes
-
-- **Git workflow:** Follow user's preference (always feature branch + draft PR, never direct commit to main)
-- **Code quality:** Ensure strict TypeScript, no `any` types; leverage MCP SDK's type definitions
-- **Testing:** Each phase has clear success criteria; do not advance to next phase if current phase fails
-- **Documentation:** README already comprehensive; update only if implementation details change
+|---|---|
+| MCP SDK Streamable HTTP API still moving | Pin SDK version exactly (`1.29.0`); document upgrade path |
+| Subprocess startup is slow (npx cold start ~3-5s × 4) | Pre-install in `node_modules`, spawn directly with `node node_modules/.bin/{server}` instead of `npx` |
+| Tool name collisions across servers | Explicit `{server}__{tool}` namespacing |
+| gcloud auth in container | Mount `~/.config/gcloud` locally; ADC + service account in K8s |
+| Memory: 4 Node subprocesses + parent ≈ 4×~100MB | Acceptable for K8s; document min memory request as 512Mi |
