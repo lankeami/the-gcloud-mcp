@@ -1,0 +1,28 @@
+{
+  "name": "the-gcloud-mcp",
+  "version": "0.1.0",
+  "description": "Aggregating MCP proxy for Google Cloud MCP servers (gcloud, observability, storage)",
+  "main": "dist/entrypoint.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "nodemon --exec ts-node src/entrypoint.ts",
+    "start": "node dist/entrypoint.js",
+    "test": "echo 'Tests not yet implemented'"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@google-cloud/gcloud-mcp": "^0.5.3",
+    "@google-cloud/observability-mcp": "^0.2.3",
+    "@google-cloud/storage-mcp": "^0.6.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.0.0",
+    "ts-node": "^10.9.0",
+    "nodemon": "^3.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
